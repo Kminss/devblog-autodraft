@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Git Context Collection Script
+Usage: devblog-git <output_dir> [--interactive] [--scope working,staged,last1,last3]
+
+Collects git status, log, and selected diffs into output directory.
+Generates git.md summary file.
+"""
+
+import sys
+import subprocess
+import json
+from pathlib import Path
+from datetime import datetime
+from typing import List, Dict, Optional, Tuple
+
+# Python 3.11+ has tomllib, older versions need tomli
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+# Handle Windows compatibility for TUI
+try:
+    import curses
+    HAS_CURSES = True
+except ImportError:
+    try:
+        import windows_curses as curses
+        HAS_CURSES = True
+    except ImportError:
+        HAS_CURSES = False
+
+
+def load_config() -> Dict:
+    """Load config from plugin config."""
+    default_config = {
+        "git": {
+            "include_working_tree": False,
+            "include_staged": False,
+            "include_last_commit": True,
+            "include_last_3_commits": False,
+            "max_diff_lines": 500
+        }
+    }
+
+    if tomllib is None:
+        return default_config
+
+    plugin_root = Path(__file__).parent.parent
+    config_path = plugin_root / "config" / "devblog.config.toml"
+
+    if config_path.exists():
+        try:
+            with open(config_path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            pass
+
+    return default_config
+
+
+def run_git_command(args: List[str], check: bool = True) -> Tuple[int, str, str]:
+    """Run a git command and return (returncode, stdout, stderr)."""
+    try:
+        result = subprocess.run(
+            ["git"] + args,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        return result.returncode, result.stdout, result.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "Command timed out"
+    except FileNotFoundError:
+        return -1, "", "Git not found"
+
+
+def check_git_repo() -> bool:
+    """Check if current directory is a git repository."""
+    code, _, _ = run_git_command(["rev-parse", "--git-dir"])
+    return code == 0
+
+
+def get_git_status() -> str:
+    """Get git status --porcelain output."""
+    code, stdout, _ = run_git_command(["status", "--porcelain"])
+    return stdout if code == 0 else ""
+
+
+def get_git_log(n: int = 20) -> str:
+    """Get recent git log."""
+    code, stdout, _ = run_git_command([
+        "log", f"-n{n}", "--oneline", "--decorate", "--date=relative"
+    ])
+    return stdout if code == 0 else ""
+
+
+def get_working_tree_diff() -> str:
+    """Get diff of working tree (unstaged changes)."""
+    code, stdout, _ = run_git_command(["diff", "HEAD"])
+    return stdout if code == 0 else ""
+
+
+def get_staged_diff() -> str:
+    """Get diff of staged changes."""
+    code, stdout, _ = run_git_command(["diff", "--cached"])
+    return stdout if code == 0 else ""
+
+
+def get_last_commit_diff() -> str:
+    """Get diff of last commit."""
+    code, stdout, _ = run_git_command(["show", "HEAD", "--stat", "--format=fuller"])
+    return stdout if code == 0 else ""
+
+
+def get_last_n_commits_diff(n: int) -> str:
+    """Get diff of last N commits."""
+    code, stdout, _ = run_git_command(["diff", f"HEAD~{n}..HEAD"])
+    return stdout if code == 0 else ""
+
+
+def get_changed_files(scope: str) -> List[Dict]:
+    """Get list of changed files with stats."""
+    if scope == "working":
+        code, stdout, _ = run_git_command(["diff", "--stat", "--numstat", "HEAD"])
+    elif scope == "staged":
+        code, stdout, _ = run_git_command(["diff", "--stat", "--numstat", "--cached"])
+    elif scope == "last1":
+        code, stdout, _ = run_git_command(["diff", "--stat", "--numstat", "HEAD~1..HEAD"])
+    elif scope == "last3":
+        code, stdout, _ = run_git_command(["diff", "--stat", "--numstat", "HEAD~3..HEAD"])
+    else:
+        return []
+
+    if code != 0:
+        return []
+
+    files = []
+    for line in stdout.strip().split('\n'):
+        if not line or '\t' not in line:
+            continue
+        parts = line.split('\t')
+        if len(parts) >= 3:
+            try:
+                added = int(parts[0]) if parts[0] != '-' else 0
+                deleted = int(parts[1]) if parts[1] != '-' else 0
+                filepath = parts[2]
+                files.append({
+                    "path": filepath,
+                    "added": added,
+                    "deleted": deleted
+                })
+            except ValueError:
+                continue
+    return files
+
+
+def extract_key_snippets(diff: str, max_lines: int = 100) -> str:
+    """Extract key snippets from diff, focusing on actual code changes."""
+    lines = diff.split('\n')
+    snippets = []
+    current_file = None
+    current_chunk = []
+    in_chunk = False
+
+    for line in lines:
+        if line.startswith('diff --git'):
+            if current_chunk and current_file:
+                snippets.append(f"### {current_file}\n```diff\n" + '\n'.join(current_chunk[-30:]) + "\n```")
+            current_file = line.split(' b/')[-1] if ' b/' in line else None
+            current_chunk = []
+            in_chunk = False
+        elif line.startswith('@@'):
+            in_chunk = True
+            current_chunk.append(line)
+        elif in_chunk and (line.startswith('+') or line.startswith('-') or line.startswith(' ')):
+            current_chunk.append(line)
+
+    if current_chunk and current_file:
+        snippets.append(f"### {current_file}\n```diff\n" + '\n'.join(current_chunk[-30:]) + "\n```")
+
+    result = '\n\n'.join(snippets[:5])  # Limit to 5 files
+    return result[:max_lines * 80] if len(result) > max_lines * 80 else result
+
+
+def generate_git_md(output_dir: Path, scopes: List[str], config: Dict) -> str:
+    """Generate git.md summary file."""
+    max_diff_lines = config.get("git", {}).get("max_diff_lines", 500)
+
+    md_content = ["# Git Context Summary", ""]
+    md_content.append(f"Generated: {datetime.now().isoformat()}")
+    md_content.append("")
+
+    # Selected scopes
+    md_content.append("## Selected Scope")
+    for scope in scopes:
+        scope_names = {
+            "working": "Working tree (uncommitted)",
+            "staged": "Staged changes",
+            "last1": "Last 1 commit",
+            "last3": "Last 3 commits"
+        }
+        md_content.append(f"- [x] {scope_names.get(scope, scope)}")
+    md_content.append("")
+
+    # Recent commits
+    log = get_git_log(10)
+    if log:
+        md_content.append("## Recent Commits")
+        md_content.append("```")
+        md_content.append(log.strip())
+        md_content.append("```")
+        md_content.append("")
+
+    # Changed files per scope
+    total_changes = 0
+    all_files = []
+
+    for scope in scopes:
+        files = get_changed_files(scope)
+        if files:
+            scope_names = {
+                "working": "Working Tree",
+                "staged": "Staged",
+                "last1": "Last Commit",
+                "last3": "Last 3 Commits"
+            }
+            md_content.append(f"## Changed Files ({scope_names.get(scope, scope)})")
+            md_content.append("")
+            md_content.append("| File | +Added | -Deleted |")
+            md_content.append("|------|--------|----------|")
+            for f in files[:20]:  # Limit to 20 files
+                md_content.append(f"| {f['path']} | +{f['added']} | -{f['deleted']} |")
+                total_changes += f['added'] + f['deleted']
+                all_files.append(f['path'])
+            md_content.append("")
+
+    # Key snippets
+    md_content.append("## Key Changes (Snippets)")
+    md_content.append("")
+
+    for scope in scopes:
+        if scope == "working":
+            diff = get_working_tree_diff()
+        elif scope == "staged":
+            diff = get_staged_diff()
+        elif scope == "last1":
+            diff = get_last_commit_diff()
+        elif scope == "last3":
+            diff = get_last_n_commits_diff(3)
+        else:
+            continue
+
+        if diff:
+            snippets = extract_key_snippets(diff, max_diff_lines)
+            if snippets:
+                md_content.append(snippets)
+                md_content.append("")
+
+    # Summary stats
+    md_content.append("## Summary")
+    md_content.append(f"- Total lines changed: ~{total_changes}")
+    md_content.append(f"- Files affected: {len(set(all_files))}")
+    md_content.append("")
+
+    # Warning if too large
+    if total_changes > max_diff_lines:
+        md_content.append(f"> **Warning**: Changes exceed {max_diff_lines} lines. Consider narrowing scope.")
+        md_content.append("")
+
+    return '\n'.join(md_content)
+
+
+# TUI for scope selection
+def draw_scope_menu(stdscr, options, selected, current):
+    """Draw the scope selection menu."""
+    stdscr.clear()
+    h, w = stdscr.getmaxyx()
+
+    title = "Select git scope (SPACE: toggle, ENTER: confirm, q: quit)"
+    try:
+        stdscr.addstr(0, 0, title[:w-1], curses.A_BOLD)
+        stdscr.addstr(1, 0, "=" * min(len(title), w-1))
+    except curses.error:
+        pass
+
+    for idx, opt in enumerate(options):
+        y = idx + 3
+        if y >= h - 2:
+            break
+
+        marker = "[x]" if idx in selected else "[ ]"
+        attr = curses.A_REVERSE if idx == current else curses.A_NORMAL
+
+        text = f"{marker} {opt['label']}"
+        if len(text) > w - 2:
+            text = text[:w-5] + "..."
+
+        try:
+            stdscr.addstr(y, 0, text, attr)
+            if opt.get("description") and idx == current:
+                desc = opt["description"][:w-4]
+                stdscr.addstr(y + 1, 4, desc, curses.A_DIM)
+        except curses.error:
+            pass
+
+    footer_y = min(len(options) + 5, h - 1)
+    try:
+        stdscr.addstr(footer_y, 0, f"Selected: {len(selected)}", curses.A_DIM)
+    except curses.error:
+        pass
+
+    stdscr.refresh()
+
+
+def select_scopes_tui(stdscr, options, defaults):
+    """Interactive scope selection."""
+    curses.curs_set(0)
+    current = 0
+    selected = set()
+
+    # Apply defaults
+    for idx, opt in enumerate(options):
+        if opt["id"] in defaults:
+            selected.add(idx)
+
+    while True:
+        draw_scope_menu(stdscr, options, selected, current)
+        key = stdscr.getch()
+
+        if key == curses.KEY_UP and current > 0:
+            current -= 1
+        elif key == curses.KEY_DOWN and current < len(options) - 1:
+            current += 1
+        elif key == ord(' '):
+            if current in selected:
+                selected.remove(current)
+            else:
+                selected.add(current)
+        elif key in (ord('\n'), curses.KEY_ENTER, 10, 13):
+            return [options[i]["id"] for i in sorted(selected)]
+        elif key in (ord('q'), ord('Q'), 27):  # q or ESC
+            return []
+
+
+def interactive_scope_selection(config: Dict) -> List[str]:
+    """Run interactive TUI for scope selection."""
+    if not HAS_CURSES:
+        print("ERROR: Interactive mode requires curses. Use --scope instead.", file=sys.stderr)
+        sys.exit(1)
+
+    git_config = config.get("git", {})
+
+    options = [
+        {
+            "id": "working",
+            "label": "Working tree (uncommitted files)",
+            "description": "Changes not yet staged"
+        },
+        {
+            "id": "staged",
+            "label": "Staged changes",
+            "description": "Changes ready to commit"
+        },
+        {
+            "id": "last1",
+            "label": "Last 1 commit",
+            "description": "Most recent commit diff"
+        },
+        {
+            "id": "last3",
+            "label": "Last 3 commits",
+            "description": "Combined diff of recent commits"
+        }
+    ]
+
+    # Determine defaults from config
+    defaults = []
+    if git_config.get("include_working_tree"):
+        defaults.append("working")
+    if git_config.get("include_staged"):
+        defaults.append("staged")
+    if git_config.get("include_last_commit", True):
+        defaults.append("last1")
+    if git_config.get("include_last_3_commits"):
+        defaults.append("last3")
+
+    return curses.wrapper(select_scopes_tui, options, defaults)
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Collect git context for blog generation")
+    parser.add_argument("output_dir", help="Output directory for git files")
+    parser.add_argument(
+        "--interactive", "-i",
+        action="store_true",
+        help="Interactive TUI for scope selection"
+    )
+    parser.add_argument(
+        "--scope",
+        help="Comma-separated scopes: working,staged,last1,last3"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output result as JSON"
+    )
+
+    args = parser.parse_args()
+
+    # Check git repo
+    if not check_git_repo():
+        error = {"error": "Not a git repository", "code": "NOT_GIT_REPO"}
+        if args.json:
+            print(json.dumps(error))
+        else:
+            print("ERROR: Not a git repository", file=sys.stderr)
+        sys.exit(1)
+
+    # Load config
+    config = load_config()
+
+    # Determine scopes
+    if args.scope:
+        scopes = [s.strip() for s in args.scope.split(",")]
+    elif args.interactive:
+        scopes = interactive_scope_selection(config)
+        if not scopes:
+            error = {"error": "No scope selected", "code": "NO_SCOPE"}
+            if args.json:
+                print(json.dumps(error))
+            else:
+                print("ERROR: No scope selected", file=sys.stderr)
+            sys.exit(1)
+    else:
+        # Use defaults from config
+        git_config = config.get("git", {})
+        scopes = []
+        if git_config.get("include_working_tree"):
+            scopes.append("working")
+        if git_config.get("include_staged"):
+            scopes.append("staged")
+        if git_config.get("include_last_commit", True):
+            scopes.append("last1")
+        if git_config.get("include_last_3_commits"):
+            scopes.append("last3")
+
+    if not scopes:
+        scopes = ["last1"]  # Fallback default
+
+    # Create output directory
+    output_dir = Path(args.output_dir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        error = {"error": f"Cannot create directory: {output_dir}", "code": "PERMISSION_ERROR"}
+        if args.json:
+            print(json.dumps(error))
+        else:
+            print(f"ERROR: Cannot create directory: {output_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    # Collect git data
+    status = get_git_status()
+    log = get_git_log()
+
+    # Save raw files
+    (output_dir / "git_status.txt").write_text(status, encoding='utf-8')
+    (output_dir / "git_log.txt").write_text(log, encoding='utf-8')
+
+    # Save selected scopes
+    (output_dir / "git_scopes.json").write_text(
+        json.dumps({"scopes": scopes}, indent=2),
+        encoding='utf-8'
+    )
+
+    # Save diffs
+    for scope in scopes:
+        if scope == "working":
+            diff = get_working_tree_diff()
+            (output_dir / "diff_working.txt").write_text(diff, encoding='utf-8')
+        elif scope == "staged":
+            diff = get_staged_diff()
+            (output_dir / "diff_staged.txt").write_text(diff, encoding='utf-8')
+        elif scope == "last1":
+            diff = get_last_commit_diff()
+            (output_dir / "diff_last1.txt").write_text(diff, encoding='utf-8')
+        elif scope == "last3":
+            diff = get_last_n_commits_diff(3)
+            (output_dir / "diff_last3.txt").write_text(diff, encoding='utf-8')
+
+    # Generate summary
+    git_md = generate_git_md(output_dir, scopes, config)
+    (output_dir / "git.md").write_text(git_md, encoding='utf-8')
+
+    # Output result
+    result = {
+        "success": True,
+        "output_dir": str(output_dir),
+        "scopes": scopes,
+        "files_generated": [
+            "git_status.txt",
+            "git_log.txt",
+            "git_scopes.json",
+            "git.md"
+        ] + [f"diff_{s}.txt" for s in scopes]
+    }
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Git context collected to: {output_dir}")
+        print(f"Scopes: {', '.join(scopes)}")
+        print(f"Summary: {output_dir / 'git.md'}")
+
+
+if __name__ == "__main__":
+    main()

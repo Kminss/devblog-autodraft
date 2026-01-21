@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""
+Interactive TUI for multi-selecting blog topics
+Usage: devblog-select <topics.json> [--max N] [--json]
+Output: JSON array of selected topic IDs to stdout
+
+Features:
+- Scrollable list for many topics
+- Selection limit from config or --max flag
+- Topic details shown for focused item
+- Keyboard: ↑↓=move, SPACE=toggle, ENTER=confirm, q=quit, ?=help
+"""
+
+import sys
+import json
+from pathlib import Path
+from typing import Dict, List, Set, Optional
+
+# Python 3.11+ has tomllib, older versions need tomli
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+# Handle Windows compatibility
+try:
+    import curses
+    HAS_CURSES = True
+except ImportError:
+    try:
+        import windows_curses as curses
+        HAS_CURSES = True
+    except ImportError:
+        HAS_CURSES = False
+
+
+def load_config() -> Dict:
+    """Load config from plugin config."""
+    default_config = {
+        "devblog": {
+            "max_posts_per_run": 3,
+            "max_topics_suggested": 8
+        }
+    }
+
+    if tomllib is None:
+        return default_config
+
+    plugin_root = Path(__file__).parent.parent
+    config_path = plugin_root / "config" / "devblog.config.toml"
+
+    if config_path.exists():
+        try:
+            with open(config_path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            pass
+
+    return default_config
+
+
+def safe_addstr(stdscr, y: int, x: int, text: str, attr=None):
+    """Safely add string to screen, handling encoding and bounds."""
+    h, w = stdscr.getmaxyx()
+    if y < 0 or y >= h or x < 0:
+        return
+
+    # Truncate text to fit screen width
+    max_len = w - x - 1
+    if max_len <= 0:
+        return
+
+    if len(text) > max_len:
+        text = text[:max_len - 3] + "..."
+
+    try:
+        # Try UTF-8 first
+        if attr is not None:
+            stdscr.addstr(y, x, text, attr)
+        else:
+            stdscr.addstr(y, x, text)
+    except curses.error:
+        # Fallback: replace non-ASCII characters
+        try:
+            safe_text = text.encode('ascii', 'replace').decode('ascii')
+            if attr is not None:
+                stdscr.addstr(y, x, safe_text, attr)
+            else:
+                stdscr.addstr(y, x, safe_text)
+        except curses.error:
+            pass  # Give up if still failing
+
+
+def draw_menu(stdscr, topics: List[Dict], selected: Set[int], current: int,
+              scroll_offset: int, max_select: int, show_help: bool = False):
+    """Draw the selection menu with scrolling support."""
+    stdscr.clear()
+    h, w = stdscr.getmaxyx()
+
+    # Reserve space: title(2) + list + footer(3) + detail(4)
+    list_height = h - 9
+    if list_height < 3:
+        list_height = 3
+
+    # Title
+    title = f"Select topics (max {max_select}) - ↑↓:move SPACE:toggle ENTER:confirm q:quit ?:help"
+    safe_addstr(stdscr, 0, 0, title, curses.A_BOLD)
+    safe_addstr(stdscr, 1, 0, "=" * min(len(title), w - 1))
+
+    # Help overlay
+    if show_help:
+        help_lines = [
+            "╔════════════ HELP ════════════╗",
+            "║ ↑/k     Move up              ║",
+            "║ ↓/j     Move down            ║",
+            "║ SPACE   Toggle selection     ║",
+            "║ ENTER   Confirm selection    ║",
+            "║ a       Select all           ║",
+            "║ n       Deselect all         ║",
+            "║ q/ESC   Quit without select  ║",
+            "║ ?       Toggle this help     ║",
+            "╚══════════════════════════════╝",
+        ]
+        start_y = (h - len(help_lines)) // 2
+        start_x = (w - 34) // 2
+        for i, line in enumerate(help_lines):
+            safe_addstr(stdscr, start_y + i, start_x, line, curses.A_REVERSE)
+        stdscr.refresh()
+        return
+
+    # Topics list with scrolling
+    visible_count = min(list_height, len(topics))
+
+    for i in range(visible_count):
+        topic_idx = scroll_offset + i
+        if topic_idx >= len(topics):
+            break
+
+        y = i + 3
+        topic = topics[topic_idx]
+
+        # Selection marker
+        marker = "[x]" if topic_idx in selected else "[ ]"
+
+        # Highlight current line
+        if topic_idx == current:
+            attr = curses.A_REVERSE
+        elif topic_idx in selected:
+            attr = curses.A_BOLD
+        else:
+            attr = curses.A_NORMAL
+
+        # Format: [x] 1. Topic Title
+        title_text = f"{marker} {topic_idx + 1}. {topic.get('title', 'Untitled')}"
+        safe_addstr(stdscr, y, 0, title_text, attr)
+
+    # Scroll indicators
+    if scroll_offset > 0:
+        safe_addstr(stdscr, 2, w - 3, "▲", curses.A_DIM)
+    if scroll_offset + visible_count < len(topics):
+        safe_addstr(stdscr, 2 + visible_count, w - 3, "▼", curses.A_DIM)
+
+    # Separator
+    detail_start_y = 3 + visible_count + 1
+    safe_addstr(stdscr, detail_start_y - 1, 0, "-" * (w - 1), curses.A_DIM)
+
+    # Current topic details
+    if 0 <= current < len(topics):
+        topic = topics[current]
+
+        # Rationale
+        rationale = topic.get('rationale', 'No description')
+        safe_addstr(stdscr, detail_start_y, 0, f"▶ {rationale}", curses.A_DIM)
+
+        # Tags
+        tags = topic.get('tags', [])
+        if isinstance(tags, list):
+            tags_str = ", ".join(tags[:5])
+        else:
+            tags_str = str(tags)
+        if tags_str:
+            safe_addstr(stdscr, detail_start_y + 1, 0, f"  Tags: {tags_str}", curses.A_DIM)
+
+        # Includes
+        includes = topic.get('include', {})
+        if isinstance(includes, dict):
+            files = includes.get('files', [])
+            if files:
+                files_str = ", ".join(files[:3])
+                safe_addstr(stdscr, detail_start_y + 2, 0, f"  Files: {files_str}", curses.A_DIM)
+
+    # Footer
+    footer_y = h - 2
+    remaining = max_select - len(selected)
+    status_text = f"Selected: {len(selected)}/{max_select}"
+    if remaining == 0:
+        status_text += " (max reached)"
+
+    safe_addstr(stdscr, footer_y, 0, status_text, curses.A_BOLD if remaining == 0 else curses.A_NORMAL)
+
+    # Progress bar
+    if len(topics) > 0:
+        progress = f"[{current + 1}/{len(topics)}]"
+        safe_addstr(stdscr, footer_y, w - len(progress) - 1, progress, curses.A_DIM)
+
+    stdscr.refresh()
+
+
+def select_topics(stdscr, topics: List[Dict], max_select: int) -> List[int]:
+    """Main selection loop with scrolling."""
+    curses.curs_set(0)  # Hide cursor
+
+    # Initialize colors if available
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+    except:
+        pass
+
+    current = 0
+    selected: Set[int] = set()
+    scroll_offset = 0
+    show_help = False
+
+    h, w = stdscr.getmaxyx()
+    list_height = max(3, h - 9)
+
+    while True:
+        # Adjust scroll to keep current visible
+        if current < scroll_offset:
+            scroll_offset = current
+        elif current >= scroll_offset + list_height:
+            scroll_offset = current - list_height + 1
+
+        draw_menu(stdscr, topics, selected, current, scroll_offset, max_select, show_help)
+
+        key = stdscr.getch()
+
+        # Handle help toggle
+        if key == ord('?'):
+            show_help = not show_help
+            continue
+
+        if show_help:
+            # Any key closes help
+            show_help = False
+            continue
+
+        # Navigation
+        if key in (curses.KEY_UP, ord('k')) and current > 0:
+            current -= 1
+        elif key in (curses.KEY_DOWN, ord('j')) and current < len(topics) - 1:
+            current += 1
+        elif key == curses.KEY_PPAGE:  # Page Up
+            current = max(0, current - list_height)
+        elif key == curses.KEY_NPAGE:  # Page Down
+            current = min(len(topics) - 1, current + list_height)
+        elif key == curses.KEY_HOME:
+            current = 0
+        elif key == curses.KEY_END:
+            current = len(topics) - 1
+
+        # Selection
+        elif key == ord(' '):  # Space to toggle
+            if current in selected:
+                selected.remove(current)
+            elif len(selected) < max_select:
+                selected.add(current)
+            # else: max reached, show warning (already shown in footer)
+
+        elif key == ord('a'):  # Select all (up to max)
+            for i in range(min(len(topics), max_select)):
+                selected.add(i)
+
+        elif key == ord('n'):  # Deselect all
+            selected.clear()
+
+        # Confirm
+        elif key in (ord('\n'), curses.KEY_ENTER, 10, 13):
+            if selected:
+                return [topics[i]["id"] for i in sorted(selected)]
+            else:
+                # No selection - show message
+                safe_addstr(stdscr, h - 1, 0, "Select at least one topic!", curses.A_BOLD)
+                stdscr.refresh()
+                curses.napms(1000)  # Show for 1 second
+
+        # Quit
+        elif key in (ord('q'), ord('Q'), 27):  # q or ESC
+            return []
+
+    return []
+
+
+def fallback_selection(topics: List[Dict], max_select: int) -> List[int]:
+    """Fallback text-based selection when curses is not available."""
+    print("\n=== Topic Selection (no TUI available) ===")
+    print(f"Max selections: {max_select}\n")
+
+    for i, topic in enumerate(topics):
+        print(f"{i + 1}. {topic.get('title', 'Untitled')}")
+        rationale = topic.get('rationale', '')
+        if rationale:
+            print(f"   → {rationale[:60]}...")
+        print()
+
+    print(f"Enter topic numbers separated by comma (e.g., 1,3,5):")
+    print(f"Or 'q' to quit:")
+
+    try:
+        user_input = input("> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return []
+
+    if user_input.lower() == 'q':
+        return []
+
+    try:
+        numbers = [int(x.strip()) for x in user_input.split(',')]
+        # Validate and limit
+        valid_ids = []
+        for num in numbers:
+            if 1 <= num <= len(topics) and len(valid_ids) < max_select:
+                topic_id = topics[num - 1].get("id")
+                if topic_id not in valid_ids:
+                    valid_ids.append(topic_id)
+        return valid_ids
+    except ValueError:
+        print("Invalid input. Please enter numbers separated by commas.")
+        return []
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Interactive TUI for selecting blog topics"
+    )
+    parser.add_argument("topics_file", help="Path to topics.json file")
+    parser.add_argument(
+        "--max", "-m",
+        type=int,
+        help="Maximum number of selections (overrides config)"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output as JSON (default behavior)"
+    )
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Use text-based fallback instead of TUI"
+    )
+
+    args = parser.parse_args()
+
+    # Load topics file
+    topics_file = Path(args.topics_file)
+    if not topics_file.exists():
+        print(json.dumps({
+            "error": f"File not found: {args.topics_file}",
+            "code": "FILE_NOT_FOUND"
+        }), file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        with open(topics_file, encoding='utf-8') as f:
+            topics = json.load(f)
+    except json.JSONDecodeError as e:
+        print(json.dumps({
+            "error": f"Invalid JSON: {e}",
+            "code": "JSON_PARSE_ERROR"
+        }), file=sys.stderr)
+        sys.exit(1)
+    except PermissionError:
+        print(json.dumps({
+            "error": f"Cannot read file: {args.topics_file}",
+            "code": "PERMISSION_ERROR"
+        }), file=sys.stderr)
+        sys.exit(1)
+
+    if not topics:
+        print(json.dumps({
+            "error": "No topics found in file",
+            "code": "EMPTY_TOPICS"
+        }), file=sys.stderr)
+        sys.exit(1)
+
+    # Ensure all topics have an ID
+    for i, topic in enumerate(topics):
+        if "id" not in topic:
+            topic["id"] = i + 1
+
+    # Determine max selections
+    if args.max:
+        max_select = args.max
+    else:
+        config = load_config()
+        max_select = config.get("devblog", {}).get("max_posts_per_run", 3)
+
+    # Ensure max_select is reasonable
+    max_select = max(1, min(max_select, len(topics)))
+
+    # Run selection
+    if args.no_tui or not HAS_CURSES:
+        if not HAS_CURSES and not args.no_tui:
+            print("Warning: curses not available, using text fallback", file=sys.stderr)
+            print("On Windows, install: pip install windows-curses", file=sys.stderr)
+
+        selected_ids = fallback_selection(topics, max_select)
+    else:
+        try:
+            selected_ids = curses.wrapper(select_topics, topics, max_select)
+        except KeyboardInterrupt:
+            print(json.dumps({
+                "error": "Cancelled by user",
+                "code": "CANCELLED"
+            }), file=sys.stderr)
+            sys.exit(1)
+        except Exception as e:
+            # Fallback on any curses error
+            print(f"TUI error: {e}, using fallback", file=sys.stderr)
+            selected_ids = fallback_selection(topics, max_select)
+
+    if not selected_ids:
+        print(json.dumps({
+            "error": "No topics selected",
+            "code": "NO_SELECTION"
+        }), file=sys.stderr)
+        sys.exit(1)
+
+    # Output selected IDs as JSON
+    print(json.dumps(selected_ids))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""
+Upload draft to Tistory as private post
+Usage: tistory-upload <draft.md> [--check-secrets] [--dry-run]
+Output: JSON with post URL and ID
+
+Features:
+- Markdown to HTML conversion (code, headings, lists, links, etc.)
+- Secret detection and masking (optional)
+- Retry logic with exponential backoff
+- Comprehensive error handling
+"""
+
+import sys
+import os
+import json
+import re
+import time
+import html
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen, Request
+from urllib.error import HTTPError, URLError
+from typing import Dict, Tuple, Optional, List
+
+# Python 3.11+ has tomllib, older versions need tomli
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+
+def load_config() -> Dict:
+    """Load Tistory config with error handling."""
+    default_config = {
+        "tistory": {
+            "enabled": True,
+            "visibility": 0,
+            "category_id": 0,
+            "accept_comment": 0,
+            "content_type": "markdown"
+        },
+        "secrets": {
+            "patterns": [
+                r'(ACCESS_TOKEN|API_KEY|SECRET|PASSWORD)[\s]*[=:][\s]*["\']?([^"\'\s\n]{8,})',
+                r'-----BEGIN (RSA |)?PRIVATE KEY-----',
+                r'\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b',
+                r'\bsk-[A-Za-z0-9]{20,}\b',
+            ],
+            "action": "mask"
+        }
+    }
+
+    if tomllib is None:
+        return default_config
+
+    plugin_root = Path(__file__).parent.parent
+    config_path = plugin_root / "config" / "devblog.config.toml"
+
+    if not config_path.exists():
+        return default_config
+
+    try:
+        with open(config_path, "rb") as f:
+            config = tomllib.load(f)
+            # Merge with defaults
+            for key in default_config:
+                if key not in config:
+                    config[key] = default_config[key]
+            return config
+    except Exception as e:
+        print(json.dumps({
+            "warning": f"Config load error: {e}, using defaults"
+        }), file=sys.stderr)
+        return default_config
+
+
+def extract_frontmatter(content: str) -> Tuple[Dict, str]:
+    """Extract frontmatter and body from markdown."""
+    frontmatter = {}
+    body = content
+
+    if content.startswith("---\n") or content.startswith("---\r\n"):
+        # Handle both Unix and Windows line endings
+        delimiter = "---\r\n" if "\r\n" in content[:10] else "---\n"
+        parts = content.split(delimiter, 2)
+
+        if len(parts) >= 3:
+            fm_text = parts[1]
+            body = parts[2]
+
+            # Parse YAML-like frontmatter
+            for line in fm_text.strip().split("\n"):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    key = key.strip()
+                    value = value.strip().strip('"\'')
+                    frontmatter[key] = value
+
+    return frontmatter, body
+
+
+def markdown_to_html(content: str) -> str:
+    """
+    Convert markdown to HTML with proper escaping.
+    Supports: code blocks, inline code, headings, bold, italic,
+    lists, links, images, blockquotes, horizontal rules.
+    """
+    result = content
+
+    # First, protect code blocks from other transformations
+    code_blocks = []
+
+    def save_code_block(match):
+        lang = match.group(1) or "text"
+        code = match.group(2)
+        # Escape HTML entities in code
+        escaped_code = html.escape(code)
+        placeholder = f"__CODE_BLOCK_{len(code_blocks)}__"
+        code_blocks.append(
+            f'<pre><code class="language-{html.escape(lang)}">{escaped_code}</code></pre>'
+        )
+        return placeholder
+
+    result = re.sub(
+        r'```(\w+)?\n(.*?)```',
+        save_code_block,
+        result,
+        flags=re.DOTALL
+    )
+
+    # Inline code (also escape HTML)
+    def escape_inline_code(match):
+        return f'<code>{html.escape(match.group(1))}</code>'
+
+    result = re.sub(r'`([^`]+)`', escape_inline_code, result)
+
+    # Blockquotes
+    def convert_blockquote(match):
+        lines = match.group(0).split('\n')
+        quote_content = '\n'.join(
+            line[2:] if line.startswith('> ') else line[1:] if line.startswith('>') else line
+            for line in lines
+        )
+        return f'<blockquote>{quote_content}</blockquote>'
+
+    result = re.sub(r'^(?:> ?.+\n?)+', convert_blockquote, result, flags=re.MULTILINE)
+
+    # Headings (h1-h6)
+    result = re.sub(r'^###### (.*?)$', r'<h6>\1</h6>', result, flags=re.MULTILINE)
+    result = re.sub(r'^##### (.*?)$', r'<h5>\1</h5>', result, flags=re.MULTILINE)
+    result = re.sub(r'^#### (.*?)$', r'<h4>\1</h4>', result, flags=re.MULTILINE)
+    result = re.sub(r'^### (.*?)$', r'<h3>\1</h3>', result, flags=re.MULTILINE)
+    result = re.sub(r'^## (.*?)$', r'<h2>\1</h2>', result, flags=re.MULTILINE)
+    result = re.sub(r'^# (.*?)$', r'<h1>\1</h1>', result, flags=re.MULTILINE)
+
+    # Horizontal rules
+    result = re.sub(r'^---+$', '<hr>', result, flags=re.MULTILINE)
+    result = re.sub(r'^\*\*\*+$', '<hr>', result, flags=re.MULTILINE)
+
+    # Unordered lists
+    def convert_ul(match):
+        items = re.findall(r'^[-*+] (.+)$', match.group(0), re.MULTILINE)
+        if items:
+            li_items = '\n'.join(f'<li>{item}</li>' for item in items)
+            return f'<ul>\n{li_items}\n</ul>'
+        return match.group(0)
+
+    result = re.sub(r'(?:^[-*+] .+\n?)+', convert_ul, result, flags=re.MULTILINE)
+
+    # Ordered lists
+    def convert_ol(match):
+        items = re.findall(r'^\d+\. (.+)$', match.group(0), re.MULTILINE)
+        if items:
+            li_items = '\n'.join(f'<li>{item}</li>' for item in items)
+            return f'<ol>\n{li_items}\n</ol>'
+        return match.group(0)
+
+    result = re.sub(r'(?:^\d+\. .+\n?)+', convert_ol, result, flags=re.MULTILINE)
+
+    # Images (before links to avoid conflict)
+    result = re.sub(
+        r'!\[([^\]]*)\]\(([^)]+)\)',
+        r'<img src="\2" alt="\1">',
+        result
+    )
+
+    # Links
+    result = re.sub(
+        r'\[([^\]]+)\]\(([^)]+)\)',
+        r'<a href="\2">\1</a>',
+        result
+    )
+
+    # Bold and italic (order matters)
+    result = re.sub(r'\*\*\*([^*]+)\*\*\*', r'<strong><em>\1</em></strong>', result)
+    result = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', result)
+    result = re.sub(r'\*([^*]+)\*', r'<em>\1</em>', result)
+    result = re.sub(r'___([^_]+)___', r'<strong><em>\1</em></strong>', result)
+    result = re.sub(r'__([^_]+)__', r'<strong>\1</strong>', result)
+    result = re.sub(r'_([^_]+)_', r'<em>\1</em>', result)
+
+    # Strikethrough
+    result = re.sub(r'~~([^~]+)~~', r'<del>\1</del>', result)
+
+    # Paragraphs (double newline = new paragraph)
+    # Split by double newlines, wrap non-tag content in <p>
+    paragraphs = re.split(r'\n\n+', result)
+    processed = []
+    for p in paragraphs:
+        p = p.strip()
+        if not p:
+            continue
+        # Don't wrap if already a block element
+        if re.match(r'^<(h[1-6]|ul|ol|pre|blockquote|hr|p|div)', p):
+            processed.append(p)
+        elif p.startswith('__CODE_BLOCK_'):
+            processed.append(p)
+        else:
+            # Convert single newlines to <br>
+            p = p.replace('\n', '<br>\n')
+            processed.append(f'<p>{p}</p>')
+
+    result = '\n\n'.join(processed)
+
+    # Restore code blocks
+    for i, block in enumerate(code_blocks):
+        result = result.replace(f'__CODE_BLOCK_{i}__', block)
+
+    return result
+
+
+def detect_secrets(content: str, patterns: List[str]) -> List[Dict]:
+    """Detect secrets in content."""
+    findings = []
+    for pattern in patterns:
+        try:
+            for match in re.finditer(pattern, content, re.IGNORECASE):
+                findings.append({
+                    "match": match.group(0)[:40] + "..." if len(match.group(0)) > 40 else match.group(0),
+                    "full_match": match.group(0),
+                    "start": match.start(),
+                    "end": match.end()
+                })
+        except re.error:
+            continue
+
+    # Deduplicate
+    seen = set()
+    unique = []
+    for f in findings:
+        key = (f["start"], f["end"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique
+
+
+def mask_secrets(content: str, findings: List[Dict]) -> str:
+    """Mask detected secrets."""
+    if not findings:
+        return content
+
+    sorted_findings = sorted(findings, key=lambda x: x["start"], reverse=True)
+    result = content
+
+    for f in sorted_findings:
+        original = f["full_match"]
+        if len(original) > 12:
+            masked = original[:4] + '*' * min(len(original) - 8, 20) + original[-4:]
+        else:
+            masked = '*' * len(original)
+        result = result[:f["start"]] + masked + result[f["end"]:]
+
+    return result
+
+
+def upload_to_tistory(title: str, content: str, tags: str, config: Dict) -> Dict:
+    """Upload post to Tistory API with retry logic."""
+    access_token = os.getenv("TISTORY_ACCESS_TOKEN")
+    blog_name = os.getenv("TISTORY_BLOG_NAME")
+
+    if not access_token:
+        return {
+            "success": False,
+            "error": "Missing TISTORY_ACCESS_TOKEN environment variable",
+            "code": "MISSING_TOKEN"
+        }
+
+    if not blog_name:
+        return {
+            "success": False,
+            "error": "Missing TISTORY_BLOG_NAME environment variable",
+            "code": "MISSING_BLOG_NAME"
+        }
+
+    tistory_config = config.get("tistory", {})
+
+    # Convert markdown to HTML if configured
+    if tistory_config.get("content_type") == "markdown":
+        content = markdown_to_html(content)
+
+    # Ensure visibility is 0 (private) for safety
+    visibility = tistory_config.get("visibility", 0)
+    if visibility != 0:
+        print(json.dumps({
+            "warning": f"Visibility was {visibility}, forcing to 0 (private) for safety"
+        }), file=sys.stderr)
+        visibility = 0
+
+    # Prepare post data
+    data = {
+        "access_token": access_token,
+        "blogName": blog_name,
+        "title": title,
+        "content": content,
+        "visibility": str(visibility),
+        "category": str(tistory_config.get("category_id", 0)),
+        "acceptComment": str(tistory_config.get("accept_comment", 0)),
+        "tag": tags if isinstance(tags, str) else ",".join(tags)
+    }
+
+    url = "https://www.tistory.com/apis/post/write"
+    max_retries = 3
+
+    for attempt in range(max_retries):
+        try:
+            encoded_data = urlencode(data).encode('utf-8')
+            req = Request(url, data=encoded_data, method="POST")
+            req.add_header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+
+            with urlopen(req, timeout=30) as response:
+                result = response.read().decode('utf-8')
+
+                # Parse XML response
+                post_id_match = re.search(r'<postId>(\d+)</postId>', result)
+                url_match = re.search(r'<url>(.*?)</url>', result)
+                error_match = re.search(r'<error_message>(.*?)</error_message>', result)
+
+                if error_match:
+                    return {
+                        "success": False,
+                        "error": error_match.group(1),
+                        "code": "API_ERROR"
+                    }
+
+                if post_id_match and url_match:
+                    return {
+                        "success": True,
+                        "post_id": post_id_match.group(1),
+                        "url": url_match.group(1),
+                        "visibility": visibility
+                    }
+                else:
+                    return {
+                        "success": False,
+                        "error": "Failed to parse response",
+                        "code": "PARSE_ERROR",
+                        "raw_response": result[:500]
+                    }
+
+        except HTTPError as e:
+            error_body = ""
+            try:
+                error_body = e.read().decode('utf-8')
+            except:
+                pass
+
+            if attempt < max_retries - 1:
+                wait_time = 2 ** attempt
+                print(json.dumps({
+                    "warning": f"HTTP {e.code} error, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
+                }), file=sys.stderr)
+                time.sleep(wait_time)
+            else:
+                return {
+                    "success": False,
+                    "error": f"HTTP {e.code}",
+                    "code": f"HTTP_{e.code}",
+                    "details": error_body[:500]
+                }
+
+        except URLError as e:
+            if attempt < max_retries - 1:
+                wait_time = 2 ** attempt
+                print(json.dumps({
+                    "warning": f"Network error, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
+                }), file=sys.stderr)
+                time.sleep(wait_time)
+            else:
+                return {
+                    "success": False,
+                    "error": str(e.reason),
+                    "code": "NETWORK_ERROR"
+                }
+
+        except TimeoutError:
+            if attempt < max_retries - 1:
+                wait_time = 2 ** attempt
+                print(json.dumps({
+                    "warning": f"Timeout, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
+                }), file=sys.stderr)
+                time.sleep(wait_time)
+            else:
+                return {
+                    "success": False,
+                    "error": "Request timed out",
+                    "code": "TIMEOUT"
+                }
+
+    return {"success": False, "error": "Max retries exceeded", "code": "MAX_RETRIES"}
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Upload markdown draft to Tistory as private post"
+    )
+    parser.add_argument("draft", help="Path to draft markdown file")
+    parser.add_argument(
+        "--check-secrets",
+        action="store_true",
+        help="Check for secrets before upload"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Don't actually upload, just show what would be sent"
+    )
+    parser.add_argument(
+        "--output-html",
+        help="Save converted HTML to file (for debugging)"
+    )
+
+    args = parser.parse_args()
+
+    # Validate input file
+    draft_file = Path(args.draft)
+    if not draft_file.exists():
+        print(json.dumps({
+            "success": False,
+            "error": f"File not found: {args.draft}",
+            "code": "FILE_NOT_FOUND"
+        }))
+        sys.exit(1)
+
+    # Load config
+    config = load_config()
+
+    # Read draft with explicit encoding
+    try:
+        with open(draft_file, encoding='utf-8') as f:
+            content = f.read()
+    except UnicodeDecodeError:
+        try:
+            with open(draft_file, encoding='cp949') as f:
+                content = f.read()
+        except UnicodeDecodeError:
+            print(json.dumps({
+                "success": False,
+                "error": "Cannot decode file (tried UTF-8 and CP949)",
+                "code": "ENCODING_ERROR"
+            }))
+            sys.exit(1)
+
+    # Extract frontmatter
+    frontmatter, body = extract_frontmatter(content)
+    title = frontmatter.get("title", draft_file.stem)
+    tags = frontmatter.get("tags", "")
+
+    # Check secrets if requested
+    secrets_config = config.get("secrets", {})
+    if args.check_secrets or secrets_config.get("action") == "block":
+        patterns = secrets_config.get("patterns", [])
+        findings = detect_secrets(body, patterns)
+
+        if findings:
+            action = secrets_config.get("action", "mask")
+
+            if action == "block":
+                print(json.dumps({
+                    "success": False,
+                    "error": "Secrets detected in draft",
+                    "code": "SECRETS_BLOCKED",
+                    "secrets_found": len(findings),
+                    "findings": [f["match"] for f in findings[:5]]
+                }))
+                sys.exit(1)
+            else:
+                # Mask secrets
+                body = mask_secrets(body, findings)
+                print(json.dumps({
+                    "warning": f"Masked {len(findings)} potential secrets"
+                }), file=sys.stderr)
+
+    # Debug: save HTML output
+    if args.output_html:
+        html_content = markdown_to_html(body)
+        Path(args.output_html).write_text(html_content, encoding='utf-8')
+        print(json.dumps({"debug": f"HTML saved to {args.output_html}"}), file=sys.stderr)
+
+    # Dry run
+    if args.dry_run:
+        html_preview = markdown_to_html(body)
+        print(json.dumps({
+            "dry_run": True,
+            "title": title,
+            "tags": tags,
+            "body_length": len(body),
+            "html_length": len(html_preview),
+            "html_preview": html_preview[:500] + "..." if len(html_preview) > 500 else html_preview
+        }, indent=2, ensure_ascii=False))
+        sys.exit(0)
+
+    # Upload
+    result = upload_to_tistory(title, body, tags, config)
+
+    # Add metadata to result
+    result["file"] = str(draft_file)
+    result["title"] = title
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    sys.exit(0 if result.get("success") else 1)
+
+
+if __name__ == "__main__":
+    main()

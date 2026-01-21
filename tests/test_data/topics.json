@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "title": "Fixing JWT Token Expiry in Production",
+    "rationale": "Common auth bug with clear before/after comparison and production impact",
+    "include": {
+      "commits": ["abc1234"],
+      "files": ["src/auth/token.js", "tests/auth.test.js"],
+      "snippets_hint": "validateToken function"
+    },
+    "placeholders": ["Token flow diagram", "Error rate chart"],
+    "tags": ["authentication", "jwt", "debugging", "nodejs"]
+  },
+  {
+    "id": 2,
+    "title": "Optimizing Database Query Performance",
+    "rationale": "Reduced query time from 2s to 50ms with index optimization",
+    "include": {
+      "commits": ["def5678"],
+      "files": ["src/db/queries.js"],
+      "snippets_hint": "findUsers query"
+    },
+    "placeholders": ["Query execution plan"],
+    "tags": ["database", "performance", "postgresql"]
+  },
+  {
+    "id": 3,
+    "title": "Implementing Rate Limiting with Redis",
+    "rationale": "Protect API from abuse with sliding window rate limiter",
+    "include": {
+      "commits": ["ghi9012"],
+      "files": ["src/middleware/rateLimit.js", "src/redis/client.js"],
+      "snippets_hint": "rateLimiter middleware"
+    },
+    "placeholders": ["Rate limiting architecture diagram"],
+    "tags": ["security", "redis", "api", "middleware"]
+  },
+  {
+    "id": 4,
+    "title": "Adding Graceful Shutdown to Express Server",
+    "rationale": "Prevent connection drops during deployment",
+    "include": {
+      "commits": ["jkl3456"],
+      "files": ["src/server.js"],
+      "snippets_hint": "shutdown handler"
+    },
+    "placeholders": ["Shutdown sequence diagram"],
+    "tags": ["devops", "express", "nodejs"]
+  },
+  {
+    "id": 5,
+    "title": "Refactoring Auth Middleware for Testability",
+    "rationale": "Dependency injection pattern for easier unit testing",
+    "include": {
+      "commits": ["mno7890"],
+      "files": ["src/middleware/auth.js", "tests/middleware/auth.test.js"],
+      "snippets_hint": "createAuthMiddleware factory"
+    },
+    "placeholders": ["Before/after architecture comparison"],
+    "tags": ["testing", "refactoring", "middleware"]
+  }
+]

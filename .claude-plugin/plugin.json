@@ -1,0 +1,54 @@
+{
+  "name": "devblog-autodraft",
+  "version": "1.1.0",
+  "description": "Auto-generate blog drafts from development sessions and git changes, then save to Tistory as private posts",
+  "author": "Your Name",
+  "license": "MIT",
+  "skills": [
+    {
+      "name": "devblog",
+      "description": "Generate blog post drafts from session insights and git changes",
+      "skillPath": "skills/devblog/SKILL.md",
+      "userInvocable": true
+    }
+  ],
+  "scripts": {
+    "devblog-config": {
+      "path": "scripts/devblog-config",
+      "description": "Configuration and run management (ensure, validate, show, clean)"
+    },
+    "devblog-git": {
+      "path": "scripts/devblog-git",
+      "description": "Git context collection with scope selection TUI"
+    },
+    "devblog-select": {
+      "path": "scripts/devblog-select",
+      "description": "Interactive TUI for topic selection with scrolling"
+    },
+    "devblog-secrets": {
+      "path": "scripts/devblog-secrets",
+      "description": "Secret detection and masking (check, mask, block)"
+    },
+    "tistory-upload": {
+      "path": "scripts/tistory-upload",
+      "description": "Upload draft to Tistory with markdown conversion and retry"
+    }
+  },
+  "requirements": {
+    "python": ">=3.11",
+    "git": ">=2.0"
+  },
+  "env": {
+    "required": [
+      "TISTORY_ACCESS_TOKEN",
+      "TISTORY_BLOG_NAME"
+    ],
+    "optional": [
+      "OPENAI_API_KEY",
+      "GEMINI_API_KEY"
+    ]
+  },
+  "hooks": {
+    "pre-upload": "devblog-secrets --action check"
+  }
+}

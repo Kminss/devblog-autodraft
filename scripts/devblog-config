@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""
+DevBlog Configuration and Run Setup Script
+Usage:
+  devblog-config ensure [run_id]     Create new run directory
+  devblog-config validate            Validate config file
+  devblog-config show                Show current configuration
+  devblog-config clean [--days N]    Clean old runs (default: 7 days)
+"""
+
+import sys
+import os
+import json
+import shutil
+from pathlib import Path
+from datetime import datetime, timedelta
+from typing import Dict, Optional, List
+
+# Python 3.11+ has tomllib, older versions need tomli
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+
+def get_plugin_root() -> Path:
+    """Get the plugin root directory."""
+    return Path(__file__).parent.parent
+
+
+def get_config_path() -> Path:
+    """Get the config file path."""
+    return get_plugin_root() / "config" / "devblog.config.toml"
+
+
+def get_default_config() -> Dict:
+    """Return default configuration."""
+    return {
+        "devblog": {
+            "runs_dir": ".devblog/runs",
+            "max_topics_suggested": 8,
+            "max_posts_per_run": 3,
+            "mask_secrets": True,
+            "pipeline_mode": "fast"
+        },
+        "tistory": {
+            "enabled": True,
+            "visibility": 0,
+            "category_id": 0,
+            "accept_comment": 0,
+            "content_type": "markdown"
+        },
+        "image": {
+            "enabled": True,
+            "provider": "none",
+            "max_images_per_post": 2,
+            "placeholder_format": "comment"
+        },
+        "secrets": {
+            "patterns": [
+                r'(ACCESS_TOKEN|API_KEY|SECRET|PASSWORD)[\s]*[=:][\s]*["\']?([^"\'\s\n]{8,})',
+                r'-----BEGIN (RSA |)?PRIVATE KEY-----',
+            ],
+            "action": "mask"
+        },
+        "git": {
+            "include_working_tree": False,
+            "include_staged": False,
+            "include_last_commit": True,
+            "include_last_3_commits": False,
+            "max_diff_lines": 500
+        }
+    }
+
+
+def load_config() -> Dict:
+    """Load config from plugin config or use defaults."""
+    config_path = get_config_path()
+    default_config = get_default_config()
+
+    if not config_path.exists():
+        return default_config
+
+    if tomllib is None:
+        print(json.dumps({
+            "warning": "tomllib not available, using defaults. Install: pip install tomli"
+        }), file=sys.stderr)
+        return default_config
+
+    try:
+        with open(config_path, "rb") as f:
+            config = tomllib.load(f)
+
+        # Merge with defaults (deep merge for nested dicts)
+        for section, values in default_config.items():
+            if section not in config:
+                config[section] = values
+            elif isinstance(values, dict):
+                for key, default_value in values.items():
+                    if key not in config[section]:
+                        config[section][key] = default_value
+
+        return config
+
+    except tomllib.TOMLDecodeError as e:
+        print(json.dumps({
+            "error": f"Invalid TOML in config file: {e}",
+            "code": "CONFIG_PARSE_ERROR",
+            "file": str(config_path)
+        }), file=sys.stderr)
+        return default_config
+
+    except PermissionError:
+        print(json.dumps({
+            "error": f"Cannot read config file: {config_path}",
+            "code": "CONFIG_PERMISSION_ERROR"
+        }), file=sys.stderr)
+        return default_config
+
+
+def validate_config(config: Dict) -> List[Dict]:
+    """Validate configuration and return list of issues."""
+    issues = []
+
+    # Check required sections
+    required_sections = ["devblog", "tistory"]
+    for section in required_sections:
+        if section not in config:
+            issues.append({
+                "level": "error",
+                "section": section,
+                "message": f"Missing required section [{section}]"
+            })
+
+    # Validate devblog section
+    devblog = config.get("devblog", {})
+
+    if devblog.get("max_posts_per_run", 0) < 1:
+        issues.append({
+            "level": "warning",
+            "section": "devblog",
+            "key": "max_posts_per_run",
+            "message": "max_posts_per_run should be at least 1"
+        })
+
+    if devblog.get("pipeline_mode") not in ["fast", "full"]:
+        issues.append({
+            "level": "warning",
+            "section": "devblog",
+            "key": "pipeline_mode",
+            "message": "pipeline_mode should be 'fast' or 'full'"
+        })
+
+    # Validate tistory section
+    tistory = config.get("tistory", {})
+
+    if tistory.get("visibility", 0) != 0:
+        issues.append({
+            "level": "warning",
+            "section": "tistory",
+            "key": "visibility",
+            "message": "visibility should be 0 (private) for safety in v1"
+        })
+
+    # Check environment variables
+    if tistory.get("enabled", True):
+        if not os.getenv("TISTORY_ACCESS_TOKEN"):
+            issues.append({
+                "level": "error",
+                "section": "environment",
+                "message": "TISTORY_ACCESS_TOKEN environment variable not set"
+            })
+        if not os.getenv("TISTORY_BLOG_NAME"):
+            issues.append({
+                "level": "error",
+                "section": "environment",
+                "message": "TISTORY_BLOG_NAME environment variable not set"
+            })
+
+    # Validate secrets patterns (check regex validity)
+    secrets = config.get("secrets", {})
+    patterns = secrets.get("patterns", [])
+    import re
+    for i, pattern in enumerate(patterns):
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            issues.append({
+                "level": "error",
+                "section": "secrets",
+                "key": f"patterns[{i}]",
+                "message": f"Invalid regex pattern: {e}"
+            })
+
+    return issues
+
+
+def ensure_run_dir(run_id: Optional[str] = None) -> Dict:
+    """Create run directory structure."""
+    config = load_config()
+
+    # Validate config first
+    issues = validate_config(config)
+    errors = [i for i in issues if i["level"] == "error"]
+
+    if errors:
+        return {
+            "success": False,
+            "error": "Configuration errors found",
+            "code": "CONFIG_INVALID",
+            "issues": errors
+        }
+
+    runs_dir = Path(config.get("devblog", {}).get("runs_dir", ".devblog/runs"))
+
+    # Generate run_id with milliseconds to avoid collision
+    if run_id is None:
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:20]
+
+    run_path = runs_dir / run_id
+
+    # Check if already exists
+    if run_path.exists():
+        # Add suffix to make unique
+        suffix = 1
+        while (runs_dir / f"{run_id}_{suffix}").exists():
+            suffix += 1
+        run_id = f"{run_id}_{suffix}"
+        run_path = runs_dir / run_id
+
+    try:
+        run_path.mkdir(parents=True, exist_ok=True)
+        (run_path / "jobs").mkdir(exist_ok=True)
+    except PermissionError:
+        return {
+            "success": False,
+            "error": f"Cannot create directory: {run_path}",
+            "code": "PERMISSION_ERROR"
+        }
+    except OSError as e:
+        return {
+            "success": False,
+            "error": f"OS error creating directory: {e}",
+            "code": "OS_ERROR"
+        }
+
+    # Save run metadata
+    metadata = {
+        "run_id": run_id,
+        "created_at": datetime.now().isoformat(),
+        "config": config,
+        "status": "initialized",
+        "plugin_version": "1.0.0"
+    }
+
+    try:
+        with open(run_path / "metadata.json", "w", encoding='utf-8') as f:
+            json.dump(metadata, f, indent=2, ensure_ascii=False)
+    except (PermissionError, OSError) as e:
+        return {
+            "success": False,
+            "error": f"Cannot write metadata: {e}",
+            "code": "WRITE_ERROR"
+        }
+
+    # Return warnings if any
+    warnings = [i for i in issues if i["level"] == "warning"]
+
+    result = {
+        "success": True,
+        "run_id": run_id,
+        "run_path": str(run_path)
+    }
+
+    if warnings:
+        result["warnings"] = warnings
+
+    return result
+
+
+def clean_old_runs(days: int = 7) -> Dict:
+    """Clean runs older than specified days."""
+    config = load_config()
+    runs_dir = Path(config.get("devblog", {}).get("runs_dir", ".devblog/runs"))
+
+    if not runs_dir.exists():
+        return {
+            "success": True,
+            "deleted": 0,
+            "message": "No runs directory found"
+        }
+
+    cutoff = datetime.now() - timedelta(days=days)
+    deleted = []
+    errors = []
+
+    for run_dir in runs_dir.iterdir():
+        if not run_dir.is_dir():
+            continue
+
+        metadata_file = run_dir / "metadata.json"
+        should_delete = False
+
+        if metadata_file.exists():
+            try:
+                with open(metadata_file, encoding='utf-8') as f:
+                    metadata = json.load(f)
+                created_at = datetime.fromisoformat(metadata.get("created_at", ""))
+                if created_at < cutoff:
+                    should_delete = True
+            except (json.JSONDecodeError, ValueError, KeyError):
+                # If can't read metadata, check directory mtime
+                mtime = datetime.fromtimestamp(run_dir.stat().st_mtime)
+                if mtime < cutoff:
+                    should_delete = True
+        else:
+            # No metadata, check mtime
+            mtime = datetime.fromtimestamp(run_dir.stat().st_mtime)
+            if mtime < cutoff:
+                should_delete = True
+
+        if should_delete:
+            try:
+                shutil.rmtree(run_dir)
+                deleted.append(str(run_dir))
+            except (PermissionError, OSError) as e:
+                errors.append({
+                    "path": str(run_dir),
+                    "error": str(e)
+                })
+
+    return {
+        "success": len(errors) == 0,
+        "deleted": len(deleted),
+        "deleted_paths": deleted,
+        "errors": errors if errors else None,
+        "cutoff_days": days
+    }
+
+
+def show_config() -> Dict:
+    """Show current configuration."""
+    config = load_config()
+    config_path = get_config_path()
+
+    # Validate
+    issues = validate_config(config)
+
+    return {
+        "config_file": str(config_path),
+        "config_exists": config_path.exists(),
+        "config": config,
+        "validation": {
+            "valid": len([i for i in issues if i["level"] == "error"]) == 0,
+            "issues": issues
+        },
+        "environment": {
+            "TISTORY_ACCESS_TOKEN": "set" if os.getenv("TISTORY_ACCESS_TOKEN") else "not set",
+            "TISTORY_BLOG_NAME": os.getenv("TISTORY_BLOG_NAME") or "not set",
+            "OPENAI_API_KEY": "set" if os.getenv("OPENAI_API_KEY") else "not set",
+            "GEMINI_API_KEY": "set" if os.getenv("GEMINI_API_KEY") else "not set"
+        }
+    }
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="DevBlog configuration and run management"
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Commands")
+
+    # ensure command
+    ensure_parser = subparsers.add_parser("ensure", help="Create new run directory")
+    ensure_parser.add_argument("run_id", nargs="?", help="Optional run ID")
+
+    # validate command
+    subparsers.add_parser("validate", help="Validate configuration")
+
+    # show command
+    subparsers.add_parser("show", help="Show current configuration")
+
+    # clean command
+    clean_parser = subparsers.add_parser("clean", help="Clean old runs")
+    clean_parser.add_argument(
+        "--days", "-d",
+        type=int,
+        default=7,
+        help="Delete runs older than N days (default: 7)"
+    )
+
+    args = parser.parse_args()
+
+    if args.command == "ensure":
+        result = ensure_run_dir(args.run_id)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0 if result.get("success") else 1)
+
+    elif args.command == "validate":
+        config = load_config()
+        issues = validate_config(config)
+        result = {
+            "valid": len([i for i in issues if i["level"] == "error"]) == 0,
+            "issues": issues
+        }
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0 if result["valid"] else 1)
+
+    elif args.command == "show":
+        result = show_config()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+
+    elif args.command == "clean":
+        result = clean_old_runs(args.days)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0 if result.get("success") else 1)
+
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

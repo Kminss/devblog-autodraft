@@ -1,0 +1,49 @@
+# DevBlog AutoDraft Configuration
+
+[devblog]
+runs_dir = ".devblog/runs"
+max_topics_suggested = 8
+max_posts_per_run = 3
+mask_secrets = true
+pipeline_mode = "fast"  # fast | full
+# fast: Architect + Writer only (3 LLM calls per topic, ~1min, ~$0.20)
+# full: Topic Miner → Architect → Researcher → Executor → Writer (5 calls, ~3min, ~$0.50)
+
+# Output language for blog posts
+language = "ko"  # ko (Korean) | en (English)
+# All generated blog posts will be written in this language
+
+[tistory]
+enabled = true
+visibility = 0  # 0=private, 1=protected, 3=public (MUST be 0 for v1)
+category_id = 0
+accept_comment = 0
+content_type = "markdown"  # markdown | html
+# markdown: converts code blocks and headings to HTML automatically
+
+[image]
+enabled = true
+provider = "none"  # none | openai | gemini (v1 default: none)
+max_images_per_post = 2
+placeholder_format = "comment"  # comment | markdown
+# comment: <!-- IMAGE_PLACEHOLDER: description -->
+# markdown: ![Image needed: description](placeholder.png)
+
+[secrets]
+# Patterns to detect secrets (regex)
+patterns = [
+    "(ACCESS_TOKEN|API_KEY|SECRET|PASSWORD)[\\s]*=[\\s]*[\"']([^\"']+)",
+    "-----BEGIN (RSA |)PRIVATE KEY-----",
+    "\\b[A-Fa-f0-9]{32,}\\b"
+]
+action = "mask"  # mask | block
+# mask: replace with *** and continue
+# block: stop upload and warn user
+
+[git]
+# Default selections (user can override in TUI)
+include_working_tree = false
+include_staged = false
+include_last_commit = true
+include_last_3_commits = false
+max_diff_lines = 500  # Prevent huge diffs from being included
